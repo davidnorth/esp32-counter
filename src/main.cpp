@@ -1,89 +1,192 @@
-// Stage 1+2: I2C bus scan + LCD hello world with diagnostics on Serial.
-// LCD: HD44780 16x2 on a PCF8574 I2C backpack (0x27 or 0x3F).
-// SDA = GPIO21, SCL = GPIO22 (ESP32 defaults).
+// Stage 2: hall sensor bring-up (display module still pending).
+//
+// The board in use is the 3144 switch module (has LED + resistor, KY-003
+// style): digital, open-collector, active LOW, powered from 5V with the
+// ESP32 internal pull-up on GPIO33. Counted on a falling-edge interrupt.
+//
+// The bare 49E board (no LED/resistor, KY-035 style) is the analog alternative:
+// linear output idling near half supply - no clean transition, so it cannot
+// use the hardware interrupt. If it is ever fitted instead, set
+// HALL_SENSOR_TYPE to HALL_LINEAR; the linear path in loop() thresholds the
+// analog reading and counts passes there.
+//
+// HALL_SENSOR_TYPE:
+//   HALL_SWITCH  - digital switch, e.g. 3144 / KY-003 (open-collector, active
+//                  LOW: output is pulled down while a magnet is present).
+//   HALL_LINEAR  - linear analog sensor, e.g. 49E / KY-035 (output idles near
+//                  half the supply; swings with field strength and polarity).
+//   HALL_PROBE   - print raw ADC + mV + digital level, no assumptions; log it
+//                  and run `tools/hall_classify.py` to tell boards apart.
+//
+// Display: TM1637 LED driver module, CLK = GPIO21, DIO = GPIO22. Set
+// USE_DISPLAY to 1 once the module arrives (see platformio.ini for the lib).
 
 #include <Arduino.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
 
-static const int I2C_SDA = 21;
-static const int I2C_SCL = 22;
-static const uint8_t LCD_ADDRS[] = {0x27, 0x3F};  // PCF8574 / PCF8574A backpacks
+#define USE_DISPLAY 0
+#if USE_DISPLAY
+#include <TM1637.h>
+static const int DISPLAY_CLK = 21;
+static const int DISPLAY_DIO = 22;
+static const uint8_t DISPLAY_DIGITS = 6;
+static const uint8_t DISPLAY_BRIGHTNESS = 4;  // 0..7
+static TM1637 display;
+#endif
 
-static LiquidCrystal_I2C *lcd = nullptr;
-static uint8_t lcdAddr = 0;
+// ---- Sensor settings --------------------------------------------------------
 
-static uint8_t scanBus(uint8_t found[], uint8_t maxFound) {
-  uint8_t n = 0;
-  for (uint8_t addr = 1; addr < 127 && n < maxFound; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      found[n++] = addr;
-    }
-  }
-  return n;
+enum HallSensorType : uint8_t {
+  HALL_SWITCH,  // 3144 / KY-003 class: digital, open-collector, active LOW
+  HALL_LINEAR,  // 49E / KY-035 class: analog, idles near half supply
+  HALL_PROBE,   // print raw ADC + mV + digital level, no assumptions
+};
+
+// Pick one for the board that is wired in. HALL_PROBE makes no assumptions.
+#define HALL_SENSOR_TYPE HALL_SWITCH
+
+static const int HALL_PIN = 33;  // ADC1_CH5; digital + analog capable
+
+// Linear mode only: a reading farther than this many ADC counts from the idle
+// (no-field) baseline counts as a magnet. Placeholder until measured. Watch
+// `hall: raw=... mv=... offset=...` for a slow pass with a magnet and without
+// to pick a value with margin.
+static const int HALL_THRESHOLD = 300;
+
+// ---- State ------------------------------------------------------------------
+
+static volatile uint32_t pulseCount = 0;  // one per magnet pass
+
+#if HALL_SENSOR_TYPE == HALL_LINEAR
+static int hallBaseline = 2048;     // idle ADC level, learned at boot
+static int hallDrift = 0;           // signed drift accumulator
+static bool hallTriggered = false;
+#endif
+
+#if HALL_SENSOR_TYPE == HALL_SWITCH
+static void IRAM_ATTR onHallPulse() {
+  pulseCount = pulseCount + 1;
 }
+#endif
 
-static void logScan() {
-  uint8_t found[8];
-  uint8_t n = scanBus(found, sizeof(found));
-  Serial.printf("i2c scan: %u device(s)", n);
-  for (uint8_t i = 0; i < n; i++) {
-    Serial.printf(" 0x%02X", found[i]);
+void setupHall() {
+#if HALL_SENSOR_TYPE == HALL_SWITCH
+  // Open-collector switch: internal pull-up to 3.3V holds HIGH when no magnet
+  // even though the board is powered from 5V.
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(HALL_PIN), onHallPulse, FALLING);
+  Serial.printf("hall: switch mode pin=%d pullup, falling-edge interrupt\n", HALL_PIN);
+
+#elif HALL_SENSOR_TYPE == HALL_LINEAR
+  analogReadResolution(12);
+  analogSetPinAttenuation(HALL_PIN, ADC_11db);  // spans the 3.3V range
+  pinMode(HALL_PIN, INPUT);
+  long sum = 0;
+  for (int i = 0; i < 64; i++) {
+    sum += analogRead(HALL_PIN);
+    delay(2);
   }
-  Serial.println();
-}
+  hallBaseline = sum / 64;
+  Serial.printf("hall: linear mode pin=%d baseline=%d threshold=%d\n",
+                HALL_PIN, hallBaseline, HALL_THRESHOLD);
 
-static bool tryInitLcd() {
-  for (uint8_t i = 0; i < sizeof(LCD_ADDRS); i++) {
-    uint8_t addr = LCD_ADDRS[i];
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() != 0) {
-      continue;
-    }
-
-    lcdAddr = addr;
-    lcd = new LiquidCrystal_I2C(addr, 16, 2);
-    lcd->init();
-    lcd->backlight();
-    lcd->clear();
-    lcd->setCursor(0, 0);
-    lcd->print("Hello, world!");
-    lcd->setCursor(0, 1);
-    lcd->print("coil winder");
-    Serial.printf("lcd: init ok at 0x%02X\n", lcdAddr);
-    return true;
-  }
-  return false;
+#elif HALL_SENSOR_TYPE == HALL_PROBE
+  // Weak pull-up so an open-collector switch reads HIGH when idle; a linear
+  // sensor drives the pin and is unaffected by it.
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  Serial.printf("hall: probe mode pin=%d (raw ADC + mV + digital level)\n", HALL_PIN);
+#endif
 }
 
 void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println();
-  Serial.println("coil-winder: lcd hello");
+  Serial.println("coil-winder: hall bring-up");
 
-  Wire.begin(I2C_SDA, I2C_SCL);
-  Wire.setClock(100000);
-  logScan();
+#if USE_DISPLAY
+  display.begin(DISPLAY_CLK, DISPLAY_DIO, DISPLAY_DIGITS);
+  display.setBrightness(DISPLAY_BRIGHTNESS);
+  display.displayInt(0, true);
+  Serial.printf("display: tm1637 clk=%d dio=%d digits=%u\n",
+                DISPLAY_CLK, DISPLAY_DIO, DISPLAY_DIGITS);
+#endif
 
-  if (!tryInitLcd()) {
-    Serial.println("lcd: NOT FOUND (expected 0x27 or 0x3F) - check 5V, GND, SDA=21, SCL=22");
+  setupHall();
+}
+
+#if HALL_SENSOR_TYPE == HALL_LINEAR
+static void updateLinearHall() {
+  int raw = (int)analogRead(HALL_PIN);
+  int offset = raw - hallBaseline;
+  int magnitude = abs(offset);
+
+  // Hysteresis: trigger at HALL_THRESHOLD, release at half that.
+  bool now = hallTriggered ? (magnitude > HALL_THRESHOLD / 2)
+                           : (magnitude > HALL_THRESHOLD);
+  if (now != hallTriggered) {
+    hallTriggered = now;
+    if (now) {
+      pulseCount = pulseCount + 1;
+      Serial.printf("hall: MAGNET  raw=%d mv=%lu baseline=%d offset=%+d count=%lu\n",
+                    raw, (unsigned long)analogReadMilliVolts(HALL_PIN),
+                    hallBaseline, offset, (unsigned long)pulseCount);
+    } else {
+      Serial.printf("hall: clear   raw=%d mv=%lu baseline=%d offset=%+d\n",
+                    raw, (unsigned long)analogReadMilliVolts(HALL_PIN),
+                    hallBaseline, offset);
+    }
+  } else if (!hallTriggered) {
+    // Track slow drift (warm-up, supply) while no magnet is present. The
+    // baseline moves 1 count only after the offset has stayed on the same
+    // side of a +/-8 dead band for 2*64 samples, so ADC noise doesn't wander it.
+    if (offset > 8) {
+      hallDrift++;
+    } else if (offset < -8) {
+      hallDrift--;
+    } else if (hallDrift > 0) {
+      hallDrift--;
+    } else if (hallDrift < 0) {
+      hallDrift++;
+    }
+    if (hallDrift >= 128 || hallDrift <= -128) {
+      hallBaseline += (hallDrift > 0) ? 1 : -1;
+      hallDrift = 0;
+    }
   }
 }
+#endif
 
 void loop() {
   static uint32_t last = 0;
 
-  if (millis() - last >= 2000) {
-    last = millis();
-    if (lcd) {
-      Serial.printf("heartbeat lcd=0x%02X\n", lcdAddr);
-    } else {
-      logScan();
-      if (tryInitLcd()) {
-        Serial.println("lcd: appeared, initialized");
-      }
-    }
+#if HALL_SENSOR_TYPE == HALL_LINEAR
+  // Sample continuously so a fast magnet pass isn't missed between log lines.
+  updateLinearHall();
+#endif
+
+  if (millis() - last < 200) {
+    return;
   }
+  last = millis();
+
+#if HALL_SENSOR_TYPE == HALL_SWITCH
+  int level = digitalRead(HALL_PIN);
+  uint32_t count = pulseCount;  // single read, atomic 32-bit load on ESP32
+  Serial.printf("hall: %s  level=%d count=%lu\n",
+                level == LOW ? "MAGNET" : "no magnet", level,
+                (unsigned long)count);
+
+#elif HALL_SENSOR_TYPE == HALL_LINEAR
+  int raw = (int)analogRead(HALL_PIN);
+  Serial.printf("hall: raw=%d mv=%lu offset=%+d state=%s count=%lu\n",
+                raw, (unsigned long)analogReadMilliVolts(HALL_PIN),
+                raw - hallBaseline, hallTriggered ? "MAGNET" : "clear",
+                (unsigned long)pulseCount);
+
+#elif HALL_SENSOR_TYPE == HALL_PROBE
+  uint16_t raw = analogRead(HALL_PIN);
+  uint32_t mv = analogReadMilliVolts(HALL_PIN);
+  int level = digitalRead(HALL_PIN);
+  Serial.printf("sensor: raw=%u mv=%lu level=%d\n", raw, (unsigned long)mv, level);
+#endif
 }

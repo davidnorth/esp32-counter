@@ -1,34 +1,46 @@
 # Pin reference — generic ESP32 DevKit (`esp32dev`)
 
-Keep this file and the firmware in sync. LCD pins are in use; the hall sensor
-and reset button pins are the assigned wiring plan (mark them confirmed once
-wired).
+Keep this file and the firmware in sync. Display pins are in use; the hall
+sensor and reset button pins are the assigned wiring plan (mark them confirmed
+once wired).
 
 | Function | ESP32 pin | Notes |
 |---|---|---|
-| LCD backpack SDA | GPIO21 | I2C data (ESP32 default) |
-| LCD backpack SCL | GPIO22 | I2C clock (ESP32 default) |
-| LCD backpack VCC | 5V / VIN | LCD logic + backlight need 5V, not 3V3 |
-| LCD backpack GND | GND | |
-| Hall sensor OUT | GPIO33 | ADC1_CH5. Works as analog input (linear sensor, e.g. 49E) or digital interrupt input (switch-type, e.g. A3144). Internal pull-up available. |
-| Hall sensor VCC | 3V3 | If the sensor supports 3.3V (49E does). If it needs 5V (A3144: 4.5V min), power it from 5V and keep OUT at 3.3V — open-collector output needs a pull-up resistor to 3V3, never to 5V. |
+| TM1637 CLK | GPIO21 | 2-wire serial clock (was LCD I2C SDA) |
+| TM1637 DIO | GPIO22 | 2-wire serial data (was LCD I2C SCL) |
+| TM1637 VCC | 3V3 or 5V | Module has onboard regulator/current limiting; 3V3 logic is fine from the ESP32 |
+| TM1637 GND | GND | |
+| Hall sensor OUT | GPIO33 | ADC1_CH5. In use as digital interrupt input for the 3144 switch board; also works as analog input for the 49E linear board. Internal pull-up available. |
+| Hall sensor VCC | 5V (3144 in use) | 3144 needs 4.5V min; its open-collector OUT is pulled up to 3.3V by GPIO33's internal pull-up, never pull up to 5V. The 49E board instead takes 3V3. |
 | Hall sensor GND | GND | |
 | Reset button | GPIO25 | Other side to GND. Configure `INPUT_PULLUP`; pressed = LOW. No external resistor needed. |
 
-## LCD
+## Display
 
-- Freenove LCD 1602: HD44780 controller on a PCF8574 (0x27) or PCF8574A (0x3F)
-  I2C backpack. Library: `marcoschwartz/LiquidCrystal_I2C`.
-- Backpack logic is 5V-powered; ESP32 I2C lines are 3.3V, which works with the
-  backpack in practice (Freenove's own ESP32 examples wire it this way).
+- TM1637 6-digit 7-segment LED module. 2-wire serial (CLK, DIO), write-only —
+  no address, no ACK, so it cannot be scanned or detected in software.
+  Library: `robtillaart/TM1637_RT`.
+- Most modules have onboard pull-ups on CLK/DIO; if not, ESP32 internal
+  pull-ups are adequate. Library default timing (10 µs bit delay) works.
+- Each digit order is fixed by the module; if digits appear reversed or
+  scrambled, adjust with `display.setDigitOrder(...)`.
+- Superseded: Freenove LCD 1602 (HD44780 + PCF8574 I2C backpack) — not used
+  in the current wiring.
 
-## Hall sensor board (3-pin, no extra components)
+## Hall sensor boards (both on hand, identified by IC marking)
 
-- Pin order varies between parts. Check the marked face/silkscreen for
+- **3144 board (in use)**: has LED + resistor on the PCB. Digital unipolar
+  switch (A3144/3144 class, KY-003 style), open-collector, active LOW,
+  non-latching. VCC from **5V** (min 4.5 V) — the 3.3 V rail is below spec.
+  GPIO33 `INPUT_PULLUP` provides the only pull-up (to 3.3 V); never an
+  external pull-up to 5 V. Triggers on south pole facing the marked face.
+  Pin order (KY-003): `-` = GND, middle = VCC, `S` = signal.
+- **49E board (spare)**: bare 3-pin, no LED/resistor (KY-035 style), linear
+  analog output idling near half supply; works from 3.3 V; needs an ADC
+  threshold in `loop()`, not an interrupt.
+- Pin order varies between clones. Check the marked face/silkscreen for
   VCC / GND / OUT before powering — reversed supply destroys the sensor.
-- Type is not yet confirmed (needs a magnifier): digital latch/switch
-  (e.g. A3144, OH3144) vs linear analog (e.g. 49E). GPIO33 supports both, so
-  wiring does not change.
+  GPIO33 supports both boards, so the wire position does not change.
 
 ## Pins avoided (and why)
 
