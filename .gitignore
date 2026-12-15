@@ -1,5 +1,21 @@
+# PlatformIO build artifacts and local config
 .pio/
+.pioenvs/
+.piolibdeps/
+
+# Editor / IDE
 .vscode/
+.idea/
+*.swp
+*~
+
+# Python
 __pycache__/
 *.pyc
+
+# Logs and serial captures
+*.log
+
+# OS junk
 .DS_Store
+Thumbs.db
