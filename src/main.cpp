@@ -44,6 +44,8 @@ static TM1637 display;
 #define HALL_SENSOR_TYPE HALL_SWITCH
 
 static const int HALL_PIN = 33;  // ADC1_CH5; digital + analog capable
+static const int BUTTON_PIN = 25;  // reset button, active LOW, INPUT_PULLUP
+static const uint32_t BUTTON_DEBOUNCE_MS = 30;
 
 // Linear mode only: a reading farther than this many ADC counts from the idle
 // (no-field) baseline counts as a magnet. Placeholder until measured. Watch
@@ -54,6 +56,10 @@ static const int HALL_THRESHOLD = 300;
 // ---- State ------------------------------------------------------------------
 
 static volatile uint32_t pulseCount = 0;  // one per magnet pass
+
+static bool buttonRawLast = HIGH;
+static bool buttonStable = HIGH;
+static uint32_t buttonChangedAt = 0;
 
 #if HALL_SENSOR_TYPE == HALL_LINEAR
 static int hallBaseline = 2048;     // idle ADC level, learned at boot
@@ -98,6 +104,32 @@ void setupHall() {
 #endif
 }
 
+void setupButton() {
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  Serial.printf("button: reset pin=%d pullup, active LOW\n", BUTTON_PIN);
+}
+
+static void updateButton() {
+  int raw = digitalRead(BUTTON_PIN);
+  if (raw != buttonRawLast) {
+    buttonRawLast = raw;
+    buttonChangedAt = millis();
+  }
+  if (raw != buttonStable && millis() - buttonChangedAt >= BUTTON_DEBOUNCE_MS) {
+    buttonStable = raw;
+    if (buttonStable == LOW) {
+      noInterrupts();
+      uint32_t before = pulseCount;
+      pulseCount = 0;
+      interrupts();
+      Serial.printf("button: pressed, count reset %lu -> 0\n",
+                    (unsigned long)before);
+    } else {
+      Serial.println("button: released");
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -113,6 +145,7 @@ void setup() {
 #endif
 
   setupHall();
+  setupButton();
 }
 
 #if HALL_SENSOR_TYPE == HALL_LINEAR
@@ -160,6 +193,8 @@ static void updateLinearHall() {
 void loop() {
   static uint32_t last = 0;
 
+  updateButton();
+
 #if HALL_SENSOR_TYPE == HALL_LINEAR
   // Sample continuously so a fast magnet pass isn't missed between log lines.
   updateLinearHall();
@@ -172,10 +207,11 @@ void loop() {
 
 #if HALL_SENSOR_TYPE == HALL_SWITCH
   int level = digitalRead(HALL_PIN);
+  int btn = digitalRead(BUTTON_PIN);
   uint32_t count = pulseCount;  // single read, atomic 32-bit load on ESP32
-  Serial.printf("hall: %s  level=%d count=%lu\n",
+  Serial.printf("hall: %s  level=%d count=%lu btn=%d\n",
                 level == LOW ? "MAGNET" : "no magnet", level,
-                (unsigned long)count);
+                (unsigned long)count, btn);
 
 #elif HALL_SENSOR_TYPE == HALL_LINEAR
   int raw = (int)analogRead(HALL_PIN);
