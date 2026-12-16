@@ -35,11 +35,10 @@ static TM1637 display;
 
 // ---- Sensor settings --------------------------------------------------------
 
-enum HallSensorType : uint8_t {
-  HALL_SWITCH,  // 3144 / KY-003 class: digital, open-collector, active LOW
-  HALL_LINEAR,  // 49E / KY-035 class: analog, idles near half supply
-  HALL_PROBE,   // print raw ADC + mV + digital level, no assumptions
-};
+// These are plain macros, not an enum: the selection below is used in #if.
+#define HALL_SWITCH 0  // 3144 / KY-003 class: digital, open-collector, active LOW
+#define HALL_LINEAR 1  // 49E / KY-035 class: analog, idles near half supply
+#define HALL_PROBE 2   // print raw ADC + mV + digital level, no assumptions
 
 // Pick one for the board that is wired in. HALL_PROBE makes no assumptions.
 #define HALL_SENSOR_TYPE HALL_SWITCH
@@ -92,6 +91,8 @@ void setupHall() {
 #elif HALL_SENSOR_TYPE == HALL_PROBE
   // Weak pull-up so an open-collector switch reads HIGH when idle; a linear
   // sensor drives the pin and is unaffected by it.
+  analogReadResolution(12);
+  analogSetPinAttenuation(HALL_PIN, ADC_11db);
   pinMode(HALL_PIN, INPUT_PULLUP);
   Serial.printf("hall: probe mode pin=%d (raw ADC + mV + digital level)\n", HALL_PIN);
 #endif
@@ -184,9 +185,13 @@ void loop() {
                 (unsigned long)pulseCount);
 
 #elif HALL_SENSOR_TYPE == HALL_PROBE
+  // Read digital first: analogRead() switches the pin to analog mode on this
+  // core, after which digitalRead() is no longer meaningful. Re-arm the input
+  // each pass since the previous analogRead() changed the pin mode.
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  int level = digitalRead(HALL_PIN);
   uint16_t raw = analogRead(HALL_PIN);
   uint32_t mv = analogReadMilliVolts(HALL_PIN);
-  int level = digitalRead(HALL_PIN);
-  Serial.printf("sensor: raw=%u mv=%lu level=%d\n", raw, (unsigned long)mv, level);
+  Serial.printf("sensor: level=%d raw=%u mv=%lu\n", level, raw, (unsigned long)mv);
 #endif
 }
