@@ -23,7 +23,7 @@
 
 #include <Arduino.h>
 
-#define USE_DISPLAY 0
+#define USE_DISPLAY 1
 #if USE_DISPLAY
 #include <TM1637.h>
 static const int DISPLAY_CLK = 21;
@@ -56,6 +56,10 @@ static const int HALL_THRESHOLD = 300;
 // ---- State ------------------------------------------------------------------
 
 static volatile uint32_t pulseCount = 0;  // one per magnet pass
+
+#if USE_DISPLAY
+static uint32_t shownCount = 0;  // last value written to the display
+#endif
 
 static bool buttonRawLast = HIGH;
 static bool buttonStable = HIGH;
@@ -198,6 +202,15 @@ void loop() {
 #if HALL_SENSOR_TYPE == HALL_LINEAR
   // Sample continuously so a fast magnet pass isn't missed between log lines.
   updateLinearHall();
+#endif
+
+#if USE_DISPLAY
+  // Redraw only when the count changed: the bit-banged refresh takes a few ms.
+  uint32_t countNow = pulseCount;
+  if (countNow != shownCount) {
+    shownCount = countNow;
+    display.displayInt(countNow, true);
+  }
 #endif
 
   if (millis() - last < 200) {
